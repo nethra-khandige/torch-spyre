@@ -937,6 +937,96 @@ auto to_host_stride_map(const SpyreTensorLayout& stl,
   return host_stride_map;
 }
 
+namespace {
+
+// Whether a reserved dim of the tensor has another dim outside it. The host
+// stride of an outer dim is a multiple of the reserved dim's size, so it
+// changes with every resize_, while the stored stride_map keeps the stride it
+// has at the declared max. Dim 0 of a tensor has nothing outside it, and
+// neither has a middle dim whose outer dims all have size 1.
+bool reservation_has_outer_dims(const SpyreTensorImpl& impl) {
+  const int64_t rank = static_cast<int64_t>(impl.dma_sizes.size());
+  for (const auto& [rdim, info] : impl.reserved_dims) {
+    if (rdim == 0) continue;
+    for (int64_t d = 0; d < rank; d++) {
+      // Equal strides mean the reserved dim has size 1 today; `d` is outside.
+      if (d != rdim && impl.dma_sizes[d] > 1 &&
+          impl.dma_strides[d] >= impl.dma_strides[rdim]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// The layout behind get_layout_in_current_strides, for a tensor for which
+// reservation_has_outer_dims is true.
+SpyreTensorLayout layout_in_current_strides(const SpyreTensorImpl& impl) {
+  SpyreTensorLayout stl = impl.spyre_layout;
+  const std::vector<int64_t>& sizes = impl.dma_sizes;
+  const int rank = static_cast<int>(sizes.size());
+
+  // The stride_map was built from the contiguous strides of the shape with
+  // every reserved dim at its max.
+  std::vector<int64_t> padded_sizes = sizes;
+  std::vector<int64_t> current_strides = impl.dma_strides;
+  for (const auto& [rdim, info] : impl.reserved_dims) {
+    padded_sizes[rdim] = info.max;
+    // A size-1 dim is never stepped. Its stride equals that of the next dim
+    // out, and one host stride must not name two device dims, so its device
+    // dim gets 0 (no host dim), as SpyreTensorLayout::init gives a size-1 dim.
+    if (sizes[rdim] == 1) current_strides[rdim] = 0;
+  }
+  std::vector<int64_t> padded_strides(rank, 1);
+  int64_t contiguous_stride = 1;
+  for (int i = rank - 1; i >= 0; i--) {
+    if (i < rank - 1) {
+      padded_strides[i] = padded_strides[i + 1] * padded_sizes[i + 1];
+    }
+    TORCH_CHECK(sizes[i] == 1 || impl.dma_strides[i] == contiguous_stride,
+                "a Spyre tensor declared with to(\"spyre\", dynamic=...) on a "
+                "dimension other than the outermost one must be contiguous at "
+                "its current size, got sizes ",
+                sizes, " and strides ", impl.dma_strides);
+    contiguous_stride *= sizes[i];
+  }
+  stl.stride_map =
+      to_host_stride_map(stl, padded_sizes, padded_strides, current_strides);
+  return stl;
+}
+
+// Copies of a view of a tensor reserved on a dim that has dims outside it.
+// TODO(#2434): support them. With the stride_map in current strides the slice
+// path of generate_dci should apply as it does for dim 0, but that has not
+// been verified on a device.
+void check_not_view_of_reserved_middle_dim(const at::Tensor& tensor,
+                                           const SpyreTensorImpl& impl,
+                                           bool host2device) {
+  if (!reservation_has_outer_dims(impl) || impl.has_intact_reservation()) {
+    return;
+  }
+  TORCH_CHECK(
+      false, "copying ", host2device ? "into" : "from",
+      " a view of a Spyre tensor declared with to(\"spyre\", dynamic=...) on a "
+      "dimension other than the outermost one is not supported yet: the view "
+      "has shape ",
+      tensor.sizes(), ", strides ", tensor.strides(), " and storage offset ",
+      tensor.storage_offset(), ", the declared tensor has shape ",
+      c10::IntArrayRef(impl.dma_sizes), ". ",
+      host2device
+          ? "Update the whole tensor on the CPU and copy it back instead."
+          : "Copy the whole tensor, and take the view on the CPU instead.");
+}
+
+}  // namespace
+
+SpyreTensorLayout get_layout_in_current_strides(const at::Tensor& tensor) {
+  const auto* impl = spyre_impl_or_reject(
+      tensor, "get_layout_in_current_strides", kCopyAdvice);
+  return reservation_has_outer_dims(*impl) ? layout_in_current_strides(*impl)
+                                           : impl->spyre_layout;
+}
+
 /*
  * Generate description of data conversion for a tensor.
  *
@@ -999,6 +1089,12 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
 
   auto spyre_tensor_impl =
       spyre_impl_or_reject(*dev_tensor, "a copy", kCopyAdvice);
+  // Everything below matches the stride_map against the tensor's own strides,
+  // so a map that holds strides at the declared max is converted first. Only
+  // this local copy of the layout changes, not the tensor's.
+  if (reservation_has_outer_dims(*spyre_tensor_impl)) {
+    stl = layout_in_current_strides(*spyre_tensor_impl);
+  }
 
   std::vector<int64_t> cpu_sizes = cpu_tensor->sizes().vec();
   std::vector<int64_t> cpu_strides = cpu_tensor->strides().vec();
@@ -1822,7 +1918,8 @@ namespace {
 
 // The reservation rules shared by spyre_empty_reserved and
 // spyre_empty_reserved_with_layout: the declaration itself (positivity, range,
-// max a multiple of granularity), today's size inside it, and dim 0 only.
+// max a multiple of granularity), today's size inside it, and any dim but the
+// innermost (stick) one, which also rules out 1-D tensors.
 void check_reservation_args(c10::IntArrayRef size, c10::ScalarType dtype,
                             int64_t dim, int64_t min_size, int64_t max_size,
                             int64_t granularity) {
@@ -1852,15 +1949,9 @@ void check_reservation_args(c10::IntArrayRef size, c10::ScalarType dtype,
               dim,
               ": padding a stick dimension changes stride_map for every "
               "outer dimension, unlike a batch/outer dimension, so the "
-              "DMA/guard logic implemented here does not apply");
-  TORCH_CHECK(dim == 0,
-              "tensor.to(\"spyre\", dynamic={dim: {...}}) does not yet "
-              "support reserving dim ",
-              dim,
-              ": only dim 0 (the outermost dimension) is supported. Padding "
-              "any other dimension changes the host stride of every "
-              "dimension outside it, which the host-to-device copy does not "
-              "handle");
+              "DMA/guard logic implemented here does not apply. Declare "
+              "another dimension (a 1-D tensor has none, so it cannot be "
+              "declared)");
 }
 
 }  // namespace
@@ -1869,17 +1960,20 @@ void check_reservation_args(c10::IntArrayRef size, c10::ScalarType dtype,
  * Allocate a Spyre tensor sized/laid out for a ceiling (`max_size`) at
  * `dim` rather than for `size[dim]` itself. `size`/`stride` remain the
  * tensor's logical (PyTorch-visible) shape; only the SpyreTensorLayout and
- * the underlying storage are computed against the padded shape. Because
- * padding dim 0 (the outermost dimension) does not change stride_map (see
- * SpyreTensorLayout::init), dma_sizes/dma_strides stay at the real shape:
- * only the real data is ever transferred, into the front of the larger
- * buffer.
+ * the underlying storage are computed against the padded shape.
+ * dma_sizes/dma_strides stay at the real shape: only the real data is ever
+ * transferred.
  *
- * Only dim 0 is supported. Padding any other non-stick dimension changes the
- * host stride of every dimension outside it, so stride_map (built from the
- * padded shape) would disagree with dma_strides (the real shape) and the
- * host-to-device copy would place data at the wrong offsets and can write
- * past the buffer. spyre_empty_reserved() rejects such a `dim`.
+ * Padding dim 0 (the outermost dimension) does not change stride_map (see
+ * SpyreTensorLayout::init). Padding any other dimension does: for [B, L, H]
+ * with L reserved, the entry of B is Lmax * H while its stride is L * H. The
+ * stored layout keeps the entries at the max, so that it is the same at every
+ * size; a reader that works at the current size converts them with
+ * get_layout_in_current_strides.
+ *
+ * For a dim other than 0 the tensor is contiguous whatever `stride` is, as the
+ * conversion needs. The copy into it reads a strided source by its own
+ * strides, so host[:, :L] can be declared without .contiguous().
  */
 at::Tensor spyre_empty_reserved(c10::IntArrayRef size, c10::IntArrayRef stride,
                                 c10::ScalarType dtype, int64_t dim,
@@ -1911,10 +2005,14 @@ at::Tensor spyre_empty_reserved(c10::IntArrayRef size, c10::IntArrayRef stride,
 
   auto spyre_tensor_impl =
       static_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl());
-  spyre_tensor_impl->set_sizes_and_strides(size, stride);
+  if (dim == 0) {
+    spyre_tensor_impl->set_sizes_and_strides(size, stride);
+  } else {
+    spyre_tensor_impl->set_sizes_contiguous(size);
+  }
   spyre_tensor_impl->spyre_layout = device_layout;
   spyre_tensor_impl->dma_sizes = size.vec();
-  spyre_tensor_impl->dma_strides = stride.vec();
+  spyre_tensor_impl->dma_strides = tensor.strides().vec();
   spyre_tensor_impl->reserved_dims = {
       {dim, ReservedDimInfo{min_size, max_size, granularity}}};
   SPYRE_RUNTIME_DEBUG() << "SpyreTensorLayout (reserved dim=" << dim
@@ -1930,6 +2028,17 @@ at::Tensor spyre_empty_reserved_with_layout(
     SpyreTensorLayout device_layout, int64_t dim, int64_t min_size,
     int64_t max_size, int64_t granularity) {
   check_reservation_args(size, dtype, dim, min_size, max_size, granularity);
+  // TODO(#2434): the carrier check below compares the layout with the strides
+  // at the current size, which fits dim 0 only: any other reserved dim changes
+  // the strides outside it. Allow the layouts get_layout_in_current_strides
+  // can convert.
+  TORCH_CHECK(dim == 0,
+              "tensor.to(\"spyre\", dynamic={dim: {...}}, device_layout=...) "
+              "does not yet support reserving dim ",
+              dim,
+              ": with an explicit layout only dim 0 (the outermost dimension) "
+              "can be reserved (#2434). Drop device_layout= to reserve dim ",
+              dim, " with the default layout");
   const auto& device_size = device_layout.device_size;
   const auto& stride_map = device_layout.stride_map;
   TORCH_CHECK(!device_size.empty() && stride_map.size() == device_size.size(),
@@ -2909,7 +3018,15 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
       self.is_privateuseone()
           ? spyre_impl_or_reject(self, "a copy", kCopyAdvice)
           : nullptr;
-  if (dst.is_privateuseone()) spyre_impl_or_reject(dst, "a copy", kCopyAdvice);
+  if (dst.is_privateuseone()) {
+    check_not_view_of_reserved_middle_dim(
+        dst, *spyre_impl_or_reject(dst, "a copy", kCopyAdvice),
+        /*host2device=*/true);
+  }
+  if (self_impl != nullptr) {
+    check_not_view_of_reserved_middle_dim(self, *self_impl,
+                                          /*host2device=*/false);
+  }
   SpyreStream stream;
   at::Tensor alloc_view;
   at::Tensor cpu_alloc;
